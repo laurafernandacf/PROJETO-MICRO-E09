@@ -17,6 +17,7 @@ const char TECLAS_MATRIZ[LINHAS][COLUNAS] = {
 const uint8_t PINOS_LINHAS[LINHAS] = {PD6, PD7, PB0, PB1};
 const uint8_t PORTO_LINHAS[LINHAS] = {0, 0, 1, 1};
 
+
 const uint8_t PINOS_COLUNAS[COLUNAS] = {PB2, PB3, PB4, PB5};
 const uint8_t PORTO_COLUNAS[COLUNAS] = {1, 1, 1, 1};
 
