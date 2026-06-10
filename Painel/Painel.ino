@@ -3,9 +3,17 @@
 #include <string.h>
 #include <stdbool.h>
 
+#define LED_VERMELHO    (1 << PD6)                  // Pino do Led Vermelho
+#define LED_VERDE       (1 << PD5)                  // Pino do Led Verde
+#define TRANCA          (1 << PD4)                  // Pino da Tranca
+#define MAGNETICO       ((PIND & (1 << PD2)) != 0)  // Leitura do Sensor Magnético (Fechado = True, Aberto = False)
+#define MAX_SENHA       6                           // Auxiliar na verificação de teclas pressionadas
+
+volatile bool acesso = false;
+
 // ------------ CONFIGURAÇÃO DO TECLADO ------------
-#define LINHAS 4
-#define COLUNAS 4
+#define LINHAS          4                           // Definição de Linhas para o Teclado Matricial
+#define COLUNAS         4                           // Definição de Colunas para o Teclado Matricial
 
 const char TECLAS_MATRIZ[LINHAS][COLUNAS] = {
   {'1','2','3','A'},
@@ -14,45 +22,52 @@ const char TECLAS_MATRIZ[LINHAS][COLUNAS] = {
   {'*','0','#','D'}
 };
 
-const uint8_t PINOS_LINHAS[LINHAS] = {PD6, PD7, PB0, PB1};
-const uint8_t PORTO_LINHAS[LINHAS] = {0, 0, 1, 1};
+// Referência de Portos: 0 = PORTD, 1 = PORTB, 2 = PORTC
+const uint8_t PINOS_LINHAS[LINHAS] = {PC0, PC1, PC2, PC3};
+const uint8_t PORTO_LINHAS[LINHAS] = {2, 2, 2, 2}; // Todos no PORTC
 
+const uint8_t PINOS_COLUNAS[COLUNAS] = {PC4, PC5, PB5, PB4};
+const uint8_t PORTO_COLUNAS[COLUNAS] = {2, 2, 1, 1}; // PC4 e PC5 no PORTC, PB5 e PB4 no PORTB
 
-const uint8_t PINOS_COLUNAS[COLUNAS] = {PB2, PB3, PB4, PB5};
-const uint8_t PORTO_COLUNAS[COLUNAS] = {1, 1, 1, 1};
-
-// ------------ LEDs ------------
-// LED verde -> PD5
-// LED vermelho -> PD3
-#define LED_VERDE_PIN PD5
-#define LED_VERM_PIN PD3
-
-#define MAX_SENHA 6
 const char SENHA_CORRETA[] = "428877"; 
 
 // ----------------- LEITURA DO TECLADO -----------------
 char lerTeclado() {
     for(uint8_t l=0; l<LINHAS; l++){
+        
+        // 1. Coloca a linha atual em LOW
         if(PORTO_LINHAS[l]==0) PORTD &= ~(1<<PINOS_LINHAS[l]);
-        else PORTB &= ~(1<<PINOS_LINHAS[l]);
-        _delay_us(5);
+        else if(PORTO_LINHAS[l]==1) PORTB &= ~(1<<PINOS_LINHAS[l]);
+        else if(PORTO_LINHAS[l]==2) PORTC &= ~(1<<PINOS_LINHAS[l]);
+        
+        _delay_us(5); // Tempo para estabilização elétrica
 
         for(uint8_t c=0; c<COLUNAS; c++){
             bool press = false;
+            
+            // 2. Lê se alguma coluna foi puxada para LOW (botão pressionado)
             if(PORTO_COLUNAS[c]==0){
                 if(!(PIND & (1<<PINOS_COLUNAS[c]))) press=true;
-            } else {
+            } else if(PORTO_COLUNAS[c]==1) {
                 if(!(PINB & (1<<PINOS_COLUNAS[c]))) press=true;
+            } else if(PORTO_COLUNAS[c]==2) {
+                if(!(PINC & (1<<PINOS_COLUNAS[c]))) press=true;
             }
+            
             if(press){
+                // 3. Devolve a linha para HIGH antes de encerrar
                 if(PORTO_LINHAS[l]==0) PORTD |= (1<<PINOS_LINHAS[l]);
-                else PORTB |= (1<<PINOS_LINHAS[l]);
+                else if(PORTO_LINHAS[l]==1) PORTB |= (1<<PINOS_LINHAS[l]);
+                else if(PORTO_LINHAS[l]==2) PORTC |= (1<<PINOS_LINHAS[l]);
+                
                 return TECLAS_MATRIZ[l][c];
             }
         }
 
+        // 4. Devolve a linha para HIGH e testa a próxima
         if(PORTO_LINHAS[l]==0) PORTD |= (1<<PINOS_LINHAS[l]);
-        else PORTB |= (1<<PINOS_LINHAS[l]);
+        else if(PORTO_LINHAS[l]==1) PORTB |= (1<<PINOS_LINHAS[l]);
+        else if(PORTO_LINHAS[l]==2) PORTC |= (1<<PINOS_LINHAS[l]);
     }
     return 0;
 }
@@ -61,34 +76,45 @@ char lerTeclado() {
 void piscar_leds(uint8_t led){ // 0 = verde, 1 = vermelho
     for(int k=0; k<2; k++){
         // Acende
-        if(led==0) PORTD |= (1<<LED_VERDE_PIN); 
-        else PORTD |= (1<<LED_VERM_PIN);        
+        if(led==0) PORTD |= LED_VERDE; 
+        else PORTD |= LED_VERMELHO;        
         _delay_ms(250);
         
         // Apaga
-        if(led==0) PORTD &= ~(1<<LED_VERDE_PIN); 
-        else PORTD &= ~(1<<LED_VERM_PIN);        
+        if(led==0) PORTD &= ~LED_VERDE; 
+        else PORTD &= ~LED_VERMELHO;        
         _delay_ms(250);
     }
 }
 
 int main(void){
-    // Configuração dos pinos do Teclado
-    DDRD |= (1<<PD6)|(1<<PD7);
-    DDRB |= (1<<PB0)|(1<<PB1);
-    DDRB &= ~((1<<PB2)|(1<<PB3)|(1<<PB4)|(1<<PB5));
-    PORTB |= (1<<PB2)|(1<<PB3)|(1<<PB4)|(1<<PB5);
-    PORTD |= (1<<PD6)|(1<<PD7);
-    PORTB |= (1<<PB0)|(1<<PB1);
+    
+    // ============ CONFIGURAÇÃO DOS PINOS DO TECLADO ============
+    
+    PORTD &= ~TRANCA; // Garante que o pino inicie desligado
 
-    // Configuração dos pinos dos LEDs como SAÍDA
-    DDRD |= (1<<LED_VERDE_PIN) | (1<<LED_VERM_PIN);
-    PORTD &= ~((1<<LED_VERDE_PIN) | (1<<LED_VERM_PIN));
+    // Configuração dos pinos de saida
+    DDRD |= LED_VERDE | LED_VERMELHO | TRANCA;
+    // Linhas configuradas como SAÍDA (PC0 a PC3)
+    DDRC |= (1<<PC0) | (1<<PC1) | (1<<PC2) | (1<<PC3);
+    // Inicializa todas as linhas em estado HIGH
+    PORTC |= (1<<PC0) | (1<<PC1) | (1<<PC2) | (1<<PC3);
+
+    // Colunas configuradas como ENTRADA (PC4, PC5, PB5, PB4)
+    DDRC &= ~((1<<PC4) | (1<<PC5));
+    DDRB &= ~((1<<PB4) | (1<<PB5));
+    // Ativação dos resistores de PULL-UP nas colunas
+    PORTC |= (1<<PC4) | (1<<PC5); 
+    PORTB |= (1<<PB4) | (1<<PB5); 
+
+    // ==========================================================
+
+    // Inicia os LEDs apagados
+    PORTD &= ~(LED_VERDE | LED_VERMELHO);
 
     char senha_digitada[MAX_SENHA+1];
     uint8_t indice = 0;
-    
-    bool acesso = false; 
+     
     char tecla_anterior = 0; 
 
     while(1){
@@ -135,5 +161,9 @@ int main(void){
         }
 
         _delay_ms(25);
+
+        if(acesso == true){
+            PORTD |= TRANCA;
+        }
     }
 }
