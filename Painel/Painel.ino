@@ -5,8 +5,6 @@
 
 #define LED_VERMELHO    (1 << PD6)                  // Pino do Led Vermelho
 #define LED_VERDE       (1 << PD5)                  // Pino do Led Verde
-#define TRANCA          (1 << PD4)                  // Pino da Tranca
-#define MAGNETICO       ((PIND & (1 << PD2)) != 0)  // Leitura do Sensor Magnético (Fechado = True, Aberto = False)
 #define MAX_SENHA       6                           // Auxiliar na verificação de teclas pressionadas
 
 volatile bool acesso = false;
@@ -90,11 +88,9 @@ void piscar_leds(uint8_t led){ // 0 = verde, 1 = vermelho
 int main(void){
     
     // ============ CONFIGURAÇÃO DOS PINOS DO TECLADO ============
-    
-    PORTD &= ~TRANCA; // Garante que o pino inicie desligado
 
     // Configuração dos pinos de saida
-    DDRD |= LED_VERDE | LED_VERMELHO | TRANCA;
+    DDRD |= LED_VERDE | LED_VERMELHO;
     // Linhas configuradas como SAÍDA (PC0 a PC3)
     DDRC |= (1<<PC0) | (1<<PC1) | (1<<PC2) | (1<<PC3);
     // Inicializa todas as linhas em estado HIGH
@@ -161,9 +157,5 @@ int main(void){
         }
 
         _delay_ms(25);
-
-        if(acesso == true){
-            PORTD |= TRANCA;
-        }
     }
 }
