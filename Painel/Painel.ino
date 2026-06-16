@@ -1,27 +1,45 @@
+#define F_CPU 16000000UL
+
 #include <avr/io.h>
+#include <avr/interrupt.h>
 #include <util/delay.h>
 #include <string.h>
 #include <stdbool.h>
+#include <stdint.h>
 
-#define F_CPU 16000000UL
+// ---------------- PINOS ----------------
 
-// Pinos Reservados para o Teclado Matricial PC0 a PC5, PB5 e PB4
-#define LED_VERMELHO    (1 << PD6)
-#define LED_VERDE       (1 << PD5)
+// Teclado matricial:
+// Linhas: PC0, PC1, PC2, PC3  -> A0, A1, A2, A3
+// Colunas: PC4, PC5, PB5, PB4 -> A4, A5, D13, D12
 
-#define PORTA           (PIND & (1 << PD2))   // HIGH = fechada, LOW = aberta
-#define TRANCA          (1 << PD3) // Tranca elétrica
-#define LUZ             (1 << PD4) // Lâmpada
-#define SENSOR          (PIND & (1 << PD7))   // Sensor PIR
+#define LED_VERMELHO    (1 << PD6)  // D6 - acesso negado / alarme
+#define LED_VERDE       (1 << PD5)  // D5 - acesso liberado
+
+#define PORTA           (PIND & (1 << PD2))   // D2 - HIGH = fechada, LOW = aberta
+#define TRANCA          (1 << PD3)             // D3 - tranca / LED amarelo
+#define SENSOR          (PIND & (1 << PD7))    // D7 - PIR
+
+#define ALARME          (1 << PB0)             // D8 - buzzer
+#define LUZ_PWM         PB1                    // D9 - OC1A - LED branco/lâmpada com PWM
+
 #define MAX_SENHA       6
-#define ALARME          (1 << PB0) // Buzzer
+#define DUTY_LUZ_ACESA  200   // brilho da lâmpada: 0 a 255
+
+// ---------------- VARIÁVEIS ----------------
 
 bool acesso = false;
 bool p_aberta = false;
-short int p_count = 0;
 bool inside = false;
+bool tranca_acionada = false;
+bool luz_acesa = false;
+bool tanca_abert = false;
+
+volatile bool evento_porta = false;
+volatile unsigned long timer_ms = 0;
 
 // ------------ CONFIGURAÇÃO DO TECLADO ------------
+
 #define LINHAS          4
 #define COLUNAS         4
 
@@ -32,7 +50,11 @@ const char TECLAS_MATRIZ[LINHAS][COLUNAS] = {
   {'*','0','#','D'}
 };
 
-// Referência de Portos: 0 = PORTD, 1 = PORTB, 2 = PORTC
+// Referência de portos:
+// 0 = PORTD
+// 1 = PORTB
+// 2 = PORTC
+
 const uint8_t PINOS_LINHAS[LINHAS] = {PC0, PC1, PC2, PC3};
 const uint8_t PORTO_LINHAS[LINHAS] = {2, 2, 2, 2};
 
@@ -42,6 +64,7 @@ const uint8_t PORTO_COLUNAS[COLUNAS] = {2, 2, 1, 1};
 const char SENHA_CORRETA[] = "428877";
 
 // ----------------- UART -----------------
+
 void uart_init(unsigned long baud) {
     unsigned int ubrr = (F_CPU / 16 / baud) - 1;
 
@@ -67,21 +90,94 @@ void uart_transmitir_string(const char *texto) {
     }
 }
 
+// ----------------- TIMER0 -----------------
+// Timer0 em modo CTC gerando interrupção a cada 1 ms.
+
+void timer0_init_1ms() {
+    TCCR0A = (1 << WGM01);              // modo CTC
+    TCCR0B = (1 << CS01) | (1 << CS00); // prescaler 64
+
+    OCR0A = 249;                        // 1 ms com 16 MHz e prescaler 64
+
+    TIMSK0 |= (1 << OCIE0A);            // habilita interrupção por comparação A
+}
+
+ISR(TIMER0_COMPA_vect) {
+    timer_ms++;
+}
+
+// ----------------- PWM TIMER1 -----------------
+// PWM da lâmpada no pino D9 / PB1 / OC1A.
+// A correção está aqui: quando duty = 0, o PWM é desconectado
+// e o pino D9 é forçado em LOW para garantir que a luz apague.
+
+void pwm_luz_init() {
+    DDRB |= (1 << LUZ_PWM); // D9 como saída
+
+    // Timer1 em Fast PWM de 8 bits.
+    // Inicialmente o PWM NÃO é conectado ao pino.
+    TCCR1A = (1 << WGM10);
+    TCCR1B = (1 << WGM12) | (1 << CS11) | (1 << CS10); // prescaler 64
+
+    OCR1A = 0;
+
+    // Garante D9 em LOW no início
+    PORTB &= ~(1 << LUZ_PWM);
+}
+
+void set_luz_pwm(uint8_t duty) {
+    if(duty == 0) {
+        // Desconecta o PWM do pino OC1A
+        TCCR1A &= ~(1 << COM1A1);
+
+        OCR1A = 0;
+
+        // Força D9 em LOW
+        PORTB &= ~(1 << LUZ_PWM);
+    } else {
+        // Conecta o PWM ao pino OC1A em modo não inversor
+        TCCR1A |= (1 << COM1A1);
+
+        OCR1A = duty;
+    }
+}
+
+// ----------------- INTERRUPÇÃO EXTERNA -----------------
+// INT0 no D2 detecta mudança da porta.
+
+void interrupcao_porta_init() {
+    DDRD &= ~(1 << PD2); // D2 como entrada
+
+    // Interrupção INT0 em qualquer mudança lógica
+    EICRA |= (1 << ISC00);
+    EICRA &= ~(1 << ISC01);
+
+    EIMSK |= (1 << INT0); // habilita INT0
+}
+
+ISR(INT0_vect) {
+    evento_porta = true;
+}
+
 // ----------------- LEITURA DO TECLADO -----------------
+
 char lerTeclado() {
     for(uint8_t l = 0; l < LINHAS; l++) {
 
         // Coloca a linha atual em LOW
-        if(PORTO_LINHAS[l] == 0) PORTD &= ~(1 << PINOS_LINHAS[l]);
-        else if(PORTO_LINHAS[l] == 1) PORTB &= ~(1 << PINOS_LINHAS[l]);
-        else if(PORTO_LINHAS[l] == 2) PORTC &= ~(1 << PINOS_LINHAS[l]);
+        if(PORTO_LINHAS[l] == 0) {
+            PORTD &= ~(1 << PINOS_LINHAS[l]);
+        } else if(PORTO_LINHAS[l] == 1) {
+            PORTB &= ~(1 << PINOS_LINHAS[l]);
+        } else if(PORTO_LINHAS[l] == 2) {
+            PORTC &= ~(1 << PINOS_LINHAS[l]);
+        }
 
         _delay_us(5);
 
         for(uint8_t c = 0; c < COLUNAS; c++) {
             bool press = false;
 
-            // Lê se alguma coluna foi puxada para LOW
             if(PORTO_COLUNAS[c] == 0) {
                 if(!(PIND & (1 << PINOS_COLUNAS[c]))) press = true;
             } else if(PORTO_COLUNAS[c] == 1) {
@@ -92,64 +188,84 @@ char lerTeclado() {
 
             if(press) {
                 // Devolve a linha para HIGH antes de encerrar
-                if(PORTO_LINHAS[l] == 0) PORTD |= (1 << PINOS_LINHAS[l]);
-                else if(PORTO_LINHAS[l] == 1) PORTB |= (1 << PINOS_LINHAS[l]);
-                else if(PORTO_LINHAS[l] == 2) PORTC |= (1 << PINOS_LINHAS[l]);
+                if(PORTO_LINHAS[l] == 0) {
+                    PORTD |= (1 << PINOS_LINHAS[l]);
+                } else if(PORTO_LINHAS[l] == 1) {
+                    PORTB |= (1 << PINOS_LINHAS[l]);
+                } else if(PORTO_LINHAS[l] == 2) {
+                    PORTC |= (1 << PINOS_LINHAS[l]);
+                }
 
                 return TECLAS_MATRIZ[l][c];
             }
         }
 
         // Devolve a linha para HIGH
-        if(PORTO_LINHAS[l] == 0) PORTD |= (1 << PINOS_LINHAS[l]);
-        else if(PORTO_LINHAS[l] == 1) PORTB |= (1 << PINOS_LINHAS[l]);
-        else if(PORTO_LINHAS[l] == 2) PORTC |= (1 << PINOS_LINHAS[l]);
+        if(PORTO_LINHAS[l] == 0) {
+            PORTD |= (1 << PINOS_LINHAS[l]);
+        } else if(PORTO_LINHAS[l] == 1) {
+            PORTB |= (1 << PINOS_LINHAS[l]);
+        } else if(PORTO_LINHAS[l] == 2) {
+            PORTC |= (1 << PINOS_LINHAS[l]);
+        }
     }
 
     return 0;
 }
 
 // ---------------- LÓGICA DOS LEDs -----------------
+
 void piscar_leds(uint8_t led) {
     for(int k = 0; k < 2; k++) {
-        if(led == 0) PORTD |= LED_VERDE;
-        else PORTD |= LED_VERMELHO;
+        if(led == 0) {
+            PORTD |= LED_VERDE;
+        } else {
+            PORTD |= LED_VERMELHO;
+        }
 
         _delay_ms(250);
 
-        if(led == 0) PORTD &= ~LED_VERDE;
-        else PORTD &= ~LED_VERMELHO;
+        if(led == 0) {
+            PORTD &= ~LED_VERDE;
+        } else {
+            PORTD &= ~LED_VERMELHO;
+        }
 
         _delay_ms(250);
     }
 }
 
-// Função Alarme
+// ---------------- FUNÇÃO DE ALARME ----------------
+// Alarme somente em situação indevida.
+// Pisca LED vermelho e toca buzzer.
+// LED branco é usado apenas como lâmpada da sala.
 
 void ativa_alarme() {
-    for(int i=0; i < 3; i++){
+    for(int i = 0; i < 3; i++) {
         PORTB |= ALARME;
-        PORTD |= LUZ;
+        PORTD |= LED_VERMELHO;
+
         _delay_ms(200);
+
         PORTB &= ~ALARME;
-        PORTD &= ~LUZ;
+        PORTD &= ~LED_VERMELHO;
+
         _delay_ms(200);
     }
 }
 
-void ativa_aviso() {
-    for(int i=0; i < 4; i++){
-        PORTB |= ALARME;
-        _delay_ms(500);
-        PORTB &= ~ALARME;
-        _delay_ms(250);
-    }
-}
+// ---------------- PROGRAMA PRINCIPAL ----------------
 
 int main(void) {
 
-    DDRD |= LED_VERDE | LED_VERMELHO | TRANCA | LUZ;
-    DDRB |= ALARME;
+    // Saídas no PORTD: LED verde, LED vermelho e tranca
+    DDRD |= LED_VERDE | LED_VERMELHO | TRANCA;
+
+    // Saídas no PORTB: buzzer e luz PWM
+    DDRB |= ALARME | (1 << LUZ_PWM);
+
+    // Entradas: porta em D2 e PIR em D7
+    DDRD &= ~((1 << PD2) | (1 << PD7));
 
     // Linhas do teclado como saída
     DDRC |= (1 << PC0) | (1 << PC1) | (1 << PC2) | (1 << PC3);
@@ -165,12 +281,20 @@ int main(void) {
     PORTC |= (1 << PC4) | (1 << PC5);
     PORTB |= (1 << PB4) | (1 << PB5);
 
-    // LEDs apagados
-    PORTD &= ~(LED_VERDE | LED_VERMELHO | LUZ);
+    // Estado inicial das saídas
+    PORTD &= ~(LED_VERDE | LED_VERMELHO | TRANCA);
     PORTB &= ~(ALARME);
 
-    // Inicializa UART em 9600 bps
+    // Inicializações
     uart_init(9600);
+    timer0_init_1ms();
+    pwm_luz_init();
+    interrupcao_porta_init();
+
+    sei(); // habilita interrupções globais
+
+    uart_transmitir_string("Sistema iniciado.\n");
+    uart_transmitir_string("Digite a senha e pressione A.\n");
 
     char senha_digitada[MAX_SENHA + 1];
     uint8_t indice = 0;
@@ -178,6 +302,19 @@ int main(void) {
 
     while(1) {
         char tecla = lerTeclado();
+
+        // Registra evento da interrupção externa da porta
+        if(evento_porta == true) {
+            evento_porta = false;
+
+            if(PORTA) {
+                uart_transmitir_string("INT0: porta fechada.\n");
+            } else {
+                uart_transmitir_string("INT0: porta aberta.\n");
+            }
+        }
+
+        // ---------------- LEITURA DA SENHA ----------------
 
         if(tecla && tecla != tecla_anterior) {
 
@@ -187,15 +324,17 @@ int main(void) {
 
                 if(indice == MAX_SENHA && strcmp(senha_digitada, SENHA_CORRETA) == 0) {
                     piscar_leds(0);
-                    acesso = true;
 
-                    // Envia para a central
-                    uart_transmitir_string("ACESSO_OK\n");
+                    acesso = true;
+                    tranca_acionada = false;
+
+                    uart_transmitir_string("ACESSO_LIBERADO\n");
                 } else {
                     piscar_leds(1);
-                    acesso = false;
 
-                    // Envia para a central
+                    acesso = false;
+                    tranca_acionada = false;
+
                     uart_transmitir_string("ACESSO_NEGADO\n");
                 }
 
@@ -206,6 +345,9 @@ int main(void) {
             else if(tecla == '*') {
                 indice = 0;
                 acesso = false;
+                tranca_acionada = false;
+
+                uart_transmitir_string("Senha apagada.\n");
             }
 
             // Demais teclas entram na senha
@@ -215,7 +357,9 @@ int main(void) {
                     indice++;
                 } else {
                     piscar_leds(1);
+
                     acesso = false;
+                    tranca_acionada = false;
                     indice = 0;
 
                     uart_transmitir_string("ACESSO_NEGADO\n");
@@ -229,14 +373,16 @@ int main(void) {
             tecla_anterior = tecla;
         }
 
-        // Resposta para dentro de casa
+        // ---------------- LÓGICA DO SISTEMA ----------------
 
+        // Pessoa ainda está fora da sala
         if(inside == false){
             if(acesso == true){
-                if(acesso == true && !p_aberta){
+                if(tranca_abert == false){
                     PORTD |= TRANCA;
                     _delay_ms(1000);
                     PORTD &= ~TRANCA;
+                    tranca_abert = true;
                 }
 
                 if(!PORTA){
@@ -270,27 +416,43 @@ int main(void) {
                     ativa_alarme();
                 }
             }
-        } else {
-            PORTD |= LUZ;
+        }
+        // Pessoa está dentro da sala
+        else {
 
-            if(!PORTA){
+            // Dentro da sala, a lâmpada só acende se o PIR detectar movimento
+            if(SENSOR) {
+                set_luz_pwm(DUTY_LUZ_ACESA);
+
+                if(luz_acesa == false) {
+                    uart_transmitir_string("Movimento detectado. Luz acesa por PWM.\n");
+                    luz_acesa = true;
+                }
+            } else {
+                set_luz_pwm(0);
+
+                if(luz_acesa == true) {
+                    uart_transmitir_string("Sem movimento. Luz apagada.\n");
+                    luz_acesa = false;
+                }
+            }
+
+            // Porta abriu para a pessoa sair
+            if(!PORTA) {
                 p_aberta = true;
-                p_count++;
-            }
-            if(!PORTA && (p_count >= 5)){
-                ativa_aviso();
-                uart_transmitir_string("Porta está aberta\n");
-                p_count = 0;
-            }
-            // Porta que estáva aberta foi fechada
-            if(PORTA && (p_aberta == true)){
-                p_aberta = false;
-                p_count = 0;
-                inside = false;
-                PORTD &= ~LUZ;
-                uart_transmitir_string("Porta foi Fechada\n");
             }
 
+            // Porta fechou depois de abrir: pessoa saiu
+            if(PORTA && p_aberta == true) {
+                p_aberta = false;
+                inside = false;
+                luz_acesa = false;
+
+                set_luz_pwm(0);
+
+                uart_transmitir_string("Porta foi fechada.\n");
+                uart_transmitir_string("Pessoa saiu. Luz apagada.\n");
+            }
         }
 
         _delay_ms(25);
