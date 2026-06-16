@@ -33,7 +33,6 @@ bool p_aberta = false;
 bool inside = false;
 bool tranca_acionada = false;
 bool luz_acesa = false;
-bool tanca_abert = false;
 
 volatile bool evento_porta = false;
 volatile unsigned long timer_ms = 0;
@@ -376,47 +375,66 @@ int main(void) {
         // ---------------- LÓGICA DO SISTEMA ----------------
 
         // Pessoa ainda está fora da sala
-        if(inside == false){
-            if(acesso == true){
-                if(tranca_abert == false){
+        if(inside == false) {
+
+            // Fora da sala, a lâmpada deve ficar sempre apagada
+            set_luz_pwm(0);
+            luz_acesa = false;
+
+            // Caso tenha acesso liberado
+            if(acesso == true) {
+
+                // Aciona a tranca apenas uma vez
+                if(!p_aberta && tranca_acionada == false) {
                     PORTD |= TRANCA;
                     _delay_ms(1000);
                     PORTD &= ~TRANCA;
-                    tranca_abert = true;
+
+                    tranca_acionada = true;
                 }
 
-                if(!PORTA){
+                // Porta abriu corretamente depois do acesso liberado
+                if(!PORTA) {
                     p_aberta = true;
-                    p_count++;
                 }
-                if(!PORTA && (p_count >= 5)){
-                    ativa_aviso();
-                    uart_transmitir_string("Porta está aberta\n");
-                    p_count = 0;
-                }
-                // Porta que estáva aberta foi fechada
-                if(PORTA && (p_aberta == true)){
+
+                // Porta fechou depois de abrir: pessoa entrou
+                if(PORTA && p_aberta == true) {
                     p_aberta = false;
-                    p_count = 0;
                     acesso = false;
                     inside = true;
-                    uart_transmitir_string("Porta foi Fechada\n");
+                    tranca_acionada = false;
+                    luz_acesa = false;
+
+                    // Luz começa apagada e só acende com movimento
+                    set_luz_pwm(0);
+
+                    uart_transmitir_string("Porta foi fechada.\n");
+                    uart_transmitir_string("Pessoa entrou. Aguardando movimento.\n");
                 }
-            }else {
-                // Sem Acesso e Porta abriu
-                if(!PORTA){
+            }
+
+            // Caso não tenha acesso liberado
+            else {
+
+                // Porta abriu sem acesso
+                if(!PORTA) {
                     uart_transmitir_string("ACESSO_NEGADO ");
                     uart_transmitir_string("PORTA FOI ABERTA\n");
+
                     ativa_alarme();
                 }
-                // Sem Acesso Sensor dectou
-                if(SENSOR){
+
+                // Sensor detectou presença sem acesso
+                if(SENSOR) {
                     uart_transmitir_string("ACESSO_NEGADO ");
-                    uart_transmitir_string("PRESENÇA DETECTADA\n");
+                    uart_transmitir_string("PRESENCA DETECTADA\n");
+
                     ativa_alarme();
                 }
             }
         }
+
         // Pessoa está dentro da sala
         else {
 
